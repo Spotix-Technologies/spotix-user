@@ -9,6 +9,7 @@ import Header from "./components/Header"
 import FeaturedBanner from "./components/FeaturedBanner"
 import FilterBar from "./components/FilterBar"
 import EventList from "./components/EventList"
+import UpcomingCarousel from "./components/UpcomingCarousel"
 import CollectionsRow from "./components/CollectionsRow"
 import EventCalendar from "./components/EventCalendar"
 import ViewSettings from "./components/ViewSettings"
@@ -96,12 +97,11 @@ const Home: React.FC<HomeProps> = ({ user }) => {
                 pageSize={PAGE_SIZE.today}
                 hideWhenEmpty
               />
-              <EventList
+              <UpcomingCarousel
                 key={`upcoming-${filters.signature}`}
                 title="Upcoming"
                 events={filters.filtered.upcoming}
                 loading={loading}
-                pageSize={PAGE_SIZE.upcoming}
                 emptyText="No upcoming events found."
               />
               <CollectionsRow collections={collections} loading={loading} />

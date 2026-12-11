@@ -61,55 +61,91 @@ function categorizeEvents(events: HomeEvent[]): CategorizedEvents {
   return { today, upcoming, past }
 }
 
+const UPCOMING_LIMIT = 15
+const TODAY_LIMIT = 15
+const PAST_LIMIT = 15
+// Over-fetch so docs dropped by the visibility rules below (groups, inactive,
+// cancelled, suspended) can't leave us short of UPCOMING_LIMIT.
+const FUTURE_FETCH = 60
+const PAST_FETCH = 30
+
+const EVENT_FIELDS = [
+  "eventName",
+  "eventVenue",
+  "eventType",
+  "eventDate",
+  "eventStart",
+  "isFree",
+  "eventImage",
+  "status",
+  "suspended",
+  "eventGroup",
+] as const
+
+function toHomeEvents(snapshot: FirebaseFirestore.QuerySnapshot): HomeEvent[] {
+  const events: HomeEvent[] = []
+
+  snapshot.forEach((doc) => {
+    const data = doc.data()
+
+    if (data.eventGroup === true) return
+
+    const status = data.status ?? "active"
+    if (status === "inactive" || status === "cancelled") return
+
+    if (data.suspended === true) return
+
+    events.push({
+      eventId: doc.id,
+      eventName: data.eventName ?? "",
+      venue: data.eventVenue ?? "",
+      eventType: data.eventType ?? "",
+      eventStartDate: data.eventDate ?? "",
+      eventStart: data.eventStart ?? "",
+      freeOrPaid: data.isFree === false,
+      eventImage: data.eventImage ?? "",
+    })
+  })
+
+  return events
+}
+
 export async function GET() {
   try {
-    // Only fetch the fields we actually need
-    const eventsSnapshot = await adminDb
-      .collection("events")
-      .select("eventName", "eventVenue", "eventType", "eventDate", "eventStart", "isFree", "eventImage", "status", "suspended", "eventGroup")
-      .limit(15)
-      .get()
+    const todayStr = getTodayDateString()
 
-    // console.log(`[home] Total docs scanned: ${eventsSnapshot.size}`)
+    // Query by date instead of grabbing an arbitrary slice of the collection.
+    // Previously a single unordered `.limit(15)` was split into today/upcoming/past
+    // afterwards, so upcoming events were usually crowded out by older ones.
+    // Same assumption as /api/v1/home/calendar: `eventDate` sorts lexicographically
+    // ("YYYY-MM-DD", or an ISO timestamp). Single-field range + orderBy needs no
+    // composite index.
+    const [futureSnapshot, pastSnapshot] = await Promise.all([
+      adminDb
+        .collection("events")
+        .where("eventDate", ">=", todayStr)
+        .orderBy("eventDate", "asc")
+        .select(...EVENT_FIELDS)
+        .limit(FUTURE_FETCH)
+        .get(),
+      adminDb
+        .collection("events")
+        .where("eventDate", "<", todayStr)
+        .orderBy("eventDate", "desc")
+        .select(...EVENT_FIELDS)
+        .limit(PAST_FETCH)
+        .get(),
+    ])
 
-    const events: HomeEvent[] = []
-
-    eventsSnapshot.forEach((doc) => {
-      const data = doc.data()
-
-      if (data.eventGroup === true) {
-        // console.log(`[home] Doc ${doc.id} — SKIPPED (eventGroup)`)
-        return
-      }
-
-      const status = data.status ?? "active"
-      if (status === "inactive" || status === "cancelled") {
-        // console.log(`[home] Doc ${doc.id} — SKIPPED (status: ${status})`)
-        return
-      }
-
-      if (data.suspended === true) {
-        // console.log(`[home] Doc ${doc.id} — SKIPPED (suspended)`)
-        return
-      }
-
-      // console.log(`[home] Doc ${doc.id} — INCLUDED as "${data.eventName}" | date: "${data.eventDate}"`)
-
-      events.push({
-        eventId: doc.id,
-        eventName: data.eventName ?? "",
-        venue: data.eventVenue ?? "",
-        eventType: data.eventType ?? "",
-        eventStartDate: data.eventDate ?? "",
-        eventStart: data.eventStart ?? "",
-        freeOrPaid: data.isFree === false,
-        eventImage: data.eventImage ?? "",
-      })
-    })
+    const events: HomeEvent[] = [...toHomeEvents(futureSnapshot), ...toHomeEvents(pastSnapshot)]
 
     // console.log(`[home] Events after filtering: ${events.length}`)
 
     const categorized = categorizeEvents(events)
+    categorized.today = categorized.today.slice(0, TODAY_LIMIT)
+    // The first 15 upcoming events, soonest first.
+    categorized.upcoming = categorized.upcoming.slice(0, UPCOMING_LIMIT)
+    categorized.past = categorized.past.slice(0, PAST_LIMIT)
 
     // console.log(`[home] today: ${categorized.today.length} | upcoming: ${categorized.upcoming.length} | past: ${categorized.past.length}`)
 

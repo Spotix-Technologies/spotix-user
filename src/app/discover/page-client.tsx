@@ -1,12 +1,12 @@
 "use client"
 
-import { useState, useEffect, useCallback } from "react"
+import { useState, useEffect, useCallback, useRef } from "react"
 import { useRouter } from "next/navigation"
 import Image from "next/image"
-import { MapPin, Music, Filter, Loader2, Calendar, ChevronDown, RefreshCw, ExternalLink } from "lucide-react"
+import { MapPin, Music, Calendar, ChevronDown } from "lucide-react"
 import UserHeader from "@/components/UserHeader"
 import Footer from "@/components/footer"
-import { NIGERIAN_STATES, fetchStateFromServer, resolvePreciseState, type GeoSource } from "@/app/lib/geo-client"
+import { NIGERIAN_STATES } from "@/app/lib/geo-client"
 
 const GENRES = ["All","Music","Arts & Culture","Technology","Food & Drinks","Sports","Business","Fashion","Comedy","Education","Religious","Social","Other"]
 
@@ -33,18 +33,6 @@ function lowestTierPrice(tiers: TicketTier[] | null): number | null {
   if (prices.length === 0) return null
   return Math.min(...prices)
 }
-
-// ── Geolocation helpers ───────────────────────────────────────────────────────
-// State detection goes through our own server route (/api/v1/geo/state) via
-// the shared helpers in @/app/lib/geo-client — see that module's doc comment
-// for why (avoids browsers stripping the User-Agent Nominatim expects, and
-// gives an IP-based fallback when the user denies the location prompt).
-//
-// The route also reports back *how* it resolved the state (see `GeoSource`).
-// We surface that distinction in the UI below, since a coarse guess can land
-// in the wrong state entirely (e.g. Nigerian mobile gateways for South-East
-// traffic are frequently geolocated to Rivers).
-const PRECISE_SOURCES: GeoSource[] = ["coordinates", "edge-coordinates"]
 
 // ── Event card ────────────────────────────────────────────────────────────────
 function DiscoverCard({ event, onClick }: { event: DiscoverEvent; onClick: () => void }) {
@@ -133,114 +121,81 @@ function CardSkeleton() {
 export default function DiscoverPageClient() {
   const router = useRouter()
 
+  // Empty string = all states. No auto geo-tagging: the page opens with every
+  // upcoming event and the visitor narrows it down by state if they want to.
   const [selectedState, setSelectedState] = useState<string>("")
   const [selectedGenre, setSelectedGenre] = useState<string>("All")
   const [events, setEvents] = useState<DiscoverEvent[]>([])
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)          // first page of a (re)filtered list
+  const [loadingMore, setLoadingMore] = useState(false) // subsequent pages
   const [error, setError] = useState<string | null>(null)
-  const [locationLoading, setLocationLoading] = useState(false)
-  const [locationError, setLocationError] = useState<string | null>(null)
-  const [locationGranted, setLocationGranted] = useState(false)
-  const [locationSource, setLocationSource] = useState<GeoSource>(null)
+  const [hasMore, setHasMore] = useState(false)
 
-  // ── Fetch events ─────────────────────────────────────────────────────────
-  const fetchEvents = useCallback(async (state: string, genre: string) => {
-    if (!state) return
-    setLoading(true); setError(null)
+  const cursorRef = useRef<string | null>(null)
+  const busyRef = useRef(false)
+  const abortRef = useRef<AbortController | null>(null)
+  const sentinelRef = useRef<HTMLDivElement>(null)
+
+  // ── Fetch a page (20 at a time) ──────────────────────────────────────────
+  const fetchPage = useCallback(async (state: string, genre: string, reset: boolean) => {
+    if (busyRef.current && !reset) return
+    abortRef.current?.abort()
+    const controller = new AbortController()
+    abortRef.current = controller
+    busyRef.current = true
+
+    if (reset) { setLoading(true); setHasMore(false); cursorRef.current = null }
+    else setLoadingMore(true)
+    setError(null)
+
     try {
-      const params = new URLSearchParams({ state })
+      const params = new URLSearchParams()
+      if (state) params.set("state", state)
       if (genre && genre !== "All") params.set("genre", genre)
-      const res = await fetch(`/api/v1/discover?${params}`)
-      if (res.status === 429) { setError("Too many requests. Please wait a moment."); return }
+      if (!reset && cursorRef.current) params.set("cursor", cursorRef.current)
+      const res = await fetch(`/api/v1/discover?${params}`, { signal: controller.signal })
+      if (res.status === 429) { setError("Too many requests. Please wait a moment."); setHasMore(false); return }
       const json = await res.json()
       if (!res.ok) throw new Error(json.error)
-      setEvents(json.events || [])
+
+      const incoming: DiscoverEvent[] = json.events || []
+      setEvents(prev => {
+        if (reset) return incoming
+        const seen = new Set(prev.map(e => `${e.state}-${e.id}`))
+        return [...prev, ...incoming.filter(e => !seen.has(`${e.state}-${e.id}`))]
+      })
+      cursorRef.current = json.nextCursor ?? null
+      setHasMore(Boolean(json.hasMore && json.nextCursor))
     } catch (e) {
+      if (e instanceof DOMException && e.name === "AbortError") return
       setError(e instanceof Error ? e.message : "Failed to load events")
+      setHasMore(false)
     } finally {
-      setLoading(false)
+      if (abortRef.current === controller) {
+        busyRef.current = false
+        setLoading(false)
+        setLoadingMore(false)
+      }
     }
   }, [])
 
+  // First page on mount (all states) and again whenever a filter changes.
   useEffect(() => {
-    if (selectedState) fetchEvents(selectedState, selectedGenre)
-  }, [selectedState, selectedGenre, fetchEvents])
+    fetchPage(selectedState, selectedGenre, true)
+    return () => abortRef.current?.abort()
+  }, [selectedState, selectedGenre, fetchPage])
 
-  // ── Location detection ──────────────────────────────────────────────────
-  // 1. Resolve an immediate default from the request's IP (no permission
-  //    prompt, works for everyone) so the page shows relevant events right away.
-  // 2. If the browser grants precise geolocation, refine/override with that —
-  //    both paths are resolved server-side via /api/v1/geo/state.
-  const requestPreciseLocation = () => {
-    if (!navigator.geolocation) {
-      setLocationError("Geolocation is not supported by your browser.")
-      return
-    }
-    setLocationLoading(true); setLocationError(null)
-
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { state, source } = await fetchStateFromServer({ lat: pos.coords.latitude, lon: pos.coords.longitude })
-        setLocationLoading(false)
-        if (state) {
-          setSelectedState(state)
-          setLocationSource(source)
-          setLocationGranted(true)
-        } else {
-          setLocationError("Could not determine your state precisely. Please select manually.")
-        }
-      },
-      (err) => {
-        setLocationLoading(false)
-        if (err.code === err.PERMISSION_DENIED) setLocationError("Location access denied. Please select your state manually.")
-        else setLocationError("Could not get your location. Please select manually.")
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
+  // Infinite scroll: when the sentinel nears the viewport, fetch the next 20.
+  useEffect(() => {
+    const el = sentinelRef.current
+    if (!el || !hasMore) return
+    const io = new IntersectionObserver(
+      ([entry]) => { if (entry.isIntersecting) fetchPage(selectedState, selectedGenre, false) },
+      { rootMargin: "400px 0px" }
     )
-  }
-
-  // Auto-detect on mount: IP-based default first (shows content immediately
-  // if it succeeds), then a silent GPS refinement in the background.
-  // The "could not determine automatically" error is only surfaced once BOTH
-  // the IP lookup and the GPS attempt have failed — previously it fired as
-  // soon as the IP lookup alone came back empty, before GPS had a chance to
-  // resolve, so it would flash even when GPS went on to succeed.
-  useEffect(() => {
-    let cancelled = false
-    setLocationLoading(true)
-    setLocationError(null)
-
-    fetchStateFromServer().then(async ({ state: ipState, source: ipSource }) => {
-      if (cancelled) return
-
-      if (ipState) {
-        // Got a usable default right away — show content now, refine silently after.
-        setSelectedState(ipState)
-        setLocationSource(ipSource)
-        setLocationLoading(false)
-      }
-
-      const precise = await resolvePreciseState()
-      if (cancelled) return
-
-      if (precise.state) {
-        setSelectedState(precise.state)
-        setLocationSource(precise.source)
-        setLocationGranted(true)
-        setLocationError(null)
-        setLocationLoading(false)
-      } else if (!ipState) {
-        // Both the IP lookup and GPS failed — now it's fair to ask the user to pick manually.
-        setLocationError("Could not determine your state automatically. Please select manually.")
-        setLocationLoading(false)
-      } else {
-        // GPS didn't pan out, but the IP-based default already applied above.
-        setLocationLoading(false)
-      }
-    })
-
-    return () => { cancelled = true }
-  }, []) // eslint-disable-line react-hooks/exhaustive-deps
+    io.observe(el)
+    return () => io.disconnect()
+  }, [hasMore, events.length, selectedState, selectedGenre, fetchPage])
 
   const handleEventClick = (event: DiscoverEvent) => {
     if (event.isSpotixEvent && event.spotixEventId) {
@@ -264,7 +219,7 @@ export default function DiscoverPageClient() {
             Event Discovery
           </h1>
           <p className="text-white/80 text-lg md:text-xl font-medium mt-2">in Nigeria</p>
-          {selectedState && locationGranted && (
+          {selectedState && (
             <div className="mt-4 flex items-center gap-2 bg-white/10 backdrop-blur-sm border border-white/20 rounded-full px-4 py-1.5">
               <MapPin className="w-4 h-4 text-white" />
               <span className="text-white text-sm font-semibold">{selectedState}</span>
@@ -275,34 +230,6 @@ export default function DiscoverPageClient() {
 
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
 
-        {/* Location prompt / error */}
-        {locationLoading && (
-          <div className="flex items-center gap-2.5 text-sm text-gray-600 bg-white border border-gray-200 rounded-xl px-4 py-3 shadow-sm">
-            <Loader2 className="w-4 h-4 animate-spin text-[#6b2fa5]" />
-            We are detecting your location…
-          </div>
-        )}
-        {locationError && (
-          <div className="flex items-start justify-between gap-3 bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 text-sm text-amber-800">
-            <span>{locationError}</span>
-            <button onClick={requestPreciseLocation} className="shrink-0 text-[#6b2fa5] font-semibold hover:underline text-xs flex items-center gap-1">
-              <RefreshCw className="w-3 h-3" /> Retry
-            </button>
-          </div>
-        )}
-
-        {/* Selected state came from a coarse network-level guess (IP/edge region),
-            not real device coordinates — this can occasionally land on the wrong
-            state, so keep the option to get a precise fix visible and easy to find. */}
-        {!locationError && selectedState && !locationLoading && !PRECISE_SOURCES.includes(locationSource) && (
-          <div className="flex items-start justify-between gap-3 bg-blue-50 border border-blue-200 rounded-xl px-4 py-3 text-sm text-blue-800">
-            <span>Showing events for {selectedState}, estimated from your network — not always exact.</span>
-            <button onClick={requestPreciseLocation} className="shrink-0 text-[#6b2fa5] font-semibold hover:underline text-xs flex items-center gap-1 whitespace-nowrap">
-              <MapPin className="w-3 h-3" /> Use precise location
-            </button>
-          </div>
-        )}
-
         {/* Filters */}
         <div className="flex flex-col sm:flex-row gap-3">
           {/* State */}
@@ -310,7 +237,7 @@ export default function DiscoverPageClient() {
             <MapPin className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
             <select value={selectedState} onChange={e => setSelectedState(e.target.value)}
               className="w-full pl-9 pr-8 py-2.5 text-sm text-gray-900 bg-white border border-gray-200 rounded-xl appearance-none focus:outline-none focus:ring-2 focus:ring-[#6b2fa5]/30 focus:border-[#6b2fa5] font-medium">
-              <option value="">Select State</option>
+              <option value="">All States</option>
               {NIGERIAN_STATES.map(s => <option key={s} value={s}>{s}</option>)}
             </select>
             <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400 pointer-events-none" />
@@ -328,42 +255,39 @@ export default function DiscoverPageClient() {
         </div>
 
         {/* Events grid */}
-        {!selectedState && !locationLoading && (
-          <div className="text-center py-16 text-gray-400">
-            <Filter className="w-8 h-8 mx-auto mb-3 text-gray-300" />
-            <p className="text-sm">Allow location access or select a state to see events near you.</p>
-          </div>
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold text-gray-900 text-lg">
+            {selectedState
+              ? <>Events in <span style={{ color: "#6b2fa5" }}>{selectedState}</span></>
+              : <>All <span style={{ color: "#6b2fa5" }}>upcoming events</span></>}
+            {selectedGenre !== "All" && <span className="text-gray-500 font-normal text-base"> · {selectedGenre}</span>}
+          </h2>
+          {!loading && <span className="text-sm text-gray-500">{events.length}{hasMore ? "+" : ""} event{events.length !== 1 ? "s" : ""}</span>}
+        </div>
+
+        {error && (
+          <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{error}</div>
         )}
 
-        {selectedState && (
-          <>
-            <div className="flex items-center justify-between">
-              <h2 className="font-bold text-gray-900 text-lg">
-                Events in <span style={{ color: "#6b2fa5" }}>{selectedState}</span>
-                {selectedGenre !== "All" && <span className="text-gray-500 font-normal text-base"> · {selectedGenre}</span>}
-              </h2>
-              {!loading && <span className="text-sm text-gray-500">{events.length} event{events.length !== 1 ? "s" : ""}</span>}
-            </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
+          {loading
+            ? Array.from({ length: 8 }).map((_, i) => <CardSkeleton key={i} />)
+            : events.length > 0
+              ? events.map(e => <DiscoverCard key={`${e.state}-${e.id}`} event={e} onClick={() => handleEventClick(e)} />)
+              : (
+                <div className="col-span-full text-center py-16 bg-white rounded-2xl border-2 border-dashed border-gray-200">
+                  <Calendar className="w-8 h-8 mx-auto mb-3 text-gray-300" />
+                  <p className="text-gray-500 text-sm">
+                    No upcoming events found{selectedState ? ` in ${selectedState}` : ""}{selectedGenre !== "All" ? ` for ${selectedGenre}` : ""}.
+                  </p>
+                </div>
+              )
+          }
+          {loadingMore && Array.from({ length: 4 }).map((_, i) => <CardSkeleton key={`more-${i}`} />)}
+        </div>
 
-            {error && (
-              <div className="bg-red-50 border border-red-200 rounded-xl px-4 py-3 text-sm text-red-700">{error}</div>
-            )}
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4 sm:gap-6">
-              {loading
-                ? Array.from({ length: 8 }).map((_, i) => <CardSkeleton key={i} />)
-                : events.length > 0
-                  ? events.map(e => <DiscoverCard key={e.id} event={e} onClick={() => handleEventClick(e)} />)
-                  : (
-                    <div className="col-span-full text-center py-16 bg-white rounded-2xl border-2 border-dashed border-gray-200">
-                      <Calendar className="w-8 h-8 mx-auto mb-3 text-gray-300" />
-                      <p className="text-gray-500 text-sm">No upcoming events found in {selectedState}{selectedGenre !== "All" ? ` for ${selectedGenre}` : ""}.</p>
-                    </div>
-                  )
-              }
-            </div>
-          </>
-        )}
+        {/* Sentinel for infinite scroll */}
+        <div ref={sentinelRef} aria-hidden="true" className="h-px" />
       </main>
 
       <Footer />
