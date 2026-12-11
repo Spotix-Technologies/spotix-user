@@ -12,6 +12,11 @@ import { FieldValue } from "firebase-admin/firestore";
  * top-level event ticketsSold — all in one atomic transaction, hence the name "atomic".
  */
 
+// Placeholder ticket type the buy dialog sends for free events with no
+// configured tiers (see buy-ticket-dialog.tsx handleFreeProceed). It never
+// exists in ticketPrices, so it must not be reported as a mismatch.
+const FREE_ADMISSION_PLACEHOLDER = "Free Admission";
+
 interface AtomicOperationsRequest {
   creatorId: string;
   eventId: string;
@@ -102,9 +107,17 @@ export async function POST(req: NextRequest) {
       const tierIndex = ticketPrices.findIndex((t) => t.policy === ticketType);
 
       if (tierIndex === -1) {
-        // Type not found in ticketPrices — log and continue without array update
-        // (event may not have typed tiers; top-level count still increments)
-        console.warn(`[Atomic] Ticket type "${ticketType}" not found in ticketPrices — skipping tier update`);
+        // Nothing to update on a tier. Expected (not a warning) for the free
+        // placeholder or an event with no typed tiers at all — the top-level
+        // ticketsSold / stats still increment below. Only warn when the event
+        // HAS tiers and the type matches none of them (a real mismatch).
+        const expectedNoTier =
+          ticketPrices.length === 0 || ticketType === FREE_ADMISSION_PLACEHOLDER;
+        if (expectedNoTier) {
+          console.log(`[Atomic] No ticketPrices tier for "${ticketType}" (free/untiered ticket) — counting at event level only`);
+        } else {
+          console.warn(`[Atomic] Ticket type "${ticketType}" not found in ticketPrices — skipping tier update`);
+        }
       }
 
       // Build the updated ticketPrices array 

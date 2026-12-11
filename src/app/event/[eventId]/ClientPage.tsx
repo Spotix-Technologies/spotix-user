@@ -218,11 +218,14 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
   //  Fetch like status 
 
   useEffect(() => {
-    if (!authChecked || !sessionUser?.uid || !eventId) return
+    // Likes are keyed by the real Firestore doc id (eventData.id) — the URL
+    // segment can be a shareable slug, which would never match a like doc.
+    const realEventId = eventData?.id
+    if (!authChecked || !sessionUser?.uid || !realEventId) return
 
     const checkLikeStatus = async () => {
       try {
-        const res = await fetch(`/api/v1/event/likes?eventId=${eventId}`, {
+        const res = await fetch(`/api/v1/event/likes?eventId=${encodeURIComponent(realEventId)}`, {
           credentials: "same-origin",
         })
         if (res.ok) {
@@ -235,7 +238,7 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
     }
 
     checkLikeStatus()
-  }, [authChecked, sessionUser?.uid, eventId])
+  }, [authChecked, sessionUser?.uid, eventData?.id])
 
   //  Fetch event data 
 
@@ -479,7 +482,7 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
       alert("Please login to like this event")
       return
     }
-    if (isLiking) return
+    if (isLiking || !eventData?.id) return
 
     setIsLiking(true)
     const prevLiked = isLiked
@@ -490,7 +493,7 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
     try {
       const res = await authFetch("/api/v1/event/likes", {
         method: "POST",
-        body: JSON.stringify({ eventId, action: isLiked ? "unlike" : "like" }),
+        body: JSON.stringify({ eventId: eventData.id, action: isLiked ? "unlike" : "like" }),
       })
 
       if (!res.ok) {
@@ -523,7 +526,11 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
       // Compute the total subtotal from the cart so free events (price=0) result in ticketPrice=0
       const cartSubtotal = cart.reduce((sum: number, item: any) => sum + (item.price * item.quantity), 0)
       const paymentData = {
-        eventId,
+        // ALWAYS the real Firestore doc id (eventData.id), never `eventId` from
+        // the URL — that segment can be a booker-chosen shareable slug, and the
+        // payment/queue flow (create-pay-ref, referral codes, queue tokens,
+        // tracking) all key off the real id.
+        eventId: eventData.id,
         eventName: eventData.eventName,
         ticketType: firstItem.ticketType,
         ticketPrice: cartSubtotal,
@@ -547,9 +554,12 @@ export default function ClientPage({ params, initialEventData, referralCode }: C
     // Keep the drawer mounted so its "One moment.." loading state stays visible
     // while the payment/queue page loads; it unmounts naturally once we navigate away.
     const guestSuffix = !isAuthenticated ? "?mode=guest" : ""
+    // Navigate with the real id too, so the queue and payment pages' route
+    // param matches the paymentData.eventId stored above (queue tokens are
+    // stored/looked up per event id — a slug here would split them).
     const destination = eventData.virtualQueueEnabled
-      ? `/event/${eventId}/queue${guestSuffix}`
-      : `/event/${eventId}/payment${guestSuffix}`
+      ? `/event/${eventData.id}/queue${guestSuffix}`
+      : `/event/${eventData.id}/payment${guestSuffix}`
     router.push(destination)
   }
 

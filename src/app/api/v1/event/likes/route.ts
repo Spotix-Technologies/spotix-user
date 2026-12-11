@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server"
 import { adminDb } from "@/app/lib/firebase-admin"
 import { FieldValue } from "firebase-admin/firestore"
 import { verifyAccessToken } from "@/app/lib/auth-tokens"
+import { fetchEventDocFromFirestore } from "@/app/lib/eventCache"
 
 // User portal access token cookie — must match COOKIE_ACCESS_TOKEN in /api/v1/auth/route.ts
 const COOKIE_ACCESS_TOKEN = "spotix_u_at"
@@ -76,7 +77,8 @@ export async function POST(request: NextRequest) {
     }
 
     const body = await request.json()
-    const { eventId, action } = body as { eventId?: string; action?: string }
+    const { eventId: rawEventId, action } = body as { eventId?: string; action?: string }
+    const eventId = rawEventId
 
     if (!eventId || !action) {
       return NextResponse.json(
@@ -92,10 +94,20 @@ export async function POST(request: NextRequest) {
       )
     }
 
+    // Safety net: `eventId` should be the real doc id, but if a shareable
+    // eventSlug slips through, resolve it — otherwise batch.update() below
+    // targets events/{slug}, which doesn't exist, and the whole batch (like
+    // doc included) fails with a 500.
+    const resolved = await fetchEventDocFromFirestore(eventId)
+    if (!resolved) {
+      return NextResponse.json({ success: false, error: "Event not found" }, { status: 404 })
+    }
+    const realEventId = resolved.id
+
     const userId = payload.uid
-    const likeDocId = `${userId}_${eventId}`
+    const likeDocId = `${userId}_${realEventId}`
     const likeDocRef = adminDb.collection("likes").doc(likeDocId)
-    const eventDocRef = adminDb.collection("events").doc(eventId)
+    const eventDocRef = adminDb.collection("events").doc(realEventId)
 
     if (action === "like") {
       // Idempotency — don't double-increment
@@ -107,7 +119,7 @@ export async function POST(request: NextRequest) {
       const batch = adminDb.batch()
       batch.set(likeDocRef, {
         userId,
-        eventId,
+        eventId: realEventId,
         likedAt: FieldValue.serverTimestamp(),
       })
       batch.update(eventDocRef, {
